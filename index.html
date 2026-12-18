@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Poligon Pelanggan</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@turf/turf@6/turf.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; font-size: 14px; }
+  body { display: flex; }
+  #side { width: 360px; min-width: 360px; height: 100%; overflow-y: auto; padding: 14px; background: #f8fafc; border-right: 1px solid #e2e8f0; }
+  #map { flex: 1; height: 100%; }
+  h1 { font-size: 18px; margin: 0 0 10px; }
+  h3 { font-size: 15px; margin: 18px 0 8px; border-top: 1px solid #e2e8f0; padding-top: 14px; }
+  label.step { display: block; font-weight: 600; margin: 12px 0 6px; }
+  button { padding: 6px 10px; border: 1px solid #cbd5e1; background: #fff; border-radius: 6px; cursor: pointer; margin: 2px 4px 2px 0; }
+  button:hover { background: #f1f5f9; }
+  button.primary { background: #2563eb; color: #fff; border-color: #2563eb; }
+  button.primary:hover { background: #1d4ed8; }
+  button.danger { color: #b91c1c; }
+  input[type=range] { width: 100%; }
+  input[type=number], input[type=text], select { width: 100%; margin: 4px 0; padding: 5px; }
+  input[type=file] { width: 100%; margin: 4px 0; }
+  #status { margin-top: 10px; padding: 8px; background: #fff; border: 1px solid #e2e8f0; border-radius: 6px; min-height: 36px; white-space: pre-line; }
+  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; }
+  .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; display: inline-block; }
+  .cnt { margin-left: auto; font-weight: 700; color: #0f172a; }
+  .muted { color: #64748b; font-size: 12px; }
+  details { margin-top: 6px; }
+  .list { max-height: 180px; overflow-y: auto; font-family: ui-monospace, Consolas, monospace; font-size: 12px; padding: 6px; background: #f1f5f9; border-radius: 6px; margin-top: 4px; }
+  #glist { max-height: 240px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 6px; background: #fff; padding: 4px 8px; }
+  .gitem { display: block; padding: 2px 0; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+  .gbar { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; margin: 4px 0; }
+</style>
+</head>
+<body>
+<div id="side">
+  <h1>Poligon Pelanggan</h1>
+
+  <section>
+    <label class="step">1. Upload data pelanggan</label>
+    <input type="file" id="file" accept=".xlsx,.xls,.csv">
+    <div class="muted">Kolom wajib: <b>IDPEL</b>, <b>KOORDINAT X</b> (lintang), <b>KOORDINAT Y</b> (bujur). Opsional: <b>NAMA</b>, <b>RBM</b> (petugas), <b>KDDK</b>. Semua kolom asli ikut diunduh.</div>
+  </section>
+
+  <section>
+    <label class="step">2. Buat poligon otomatis per petugas / KDDK</label>
+    <select id="gby">
+      <option value="rbm">Petugas (RBM)</option>
+      <option value="kddk">KDDK (awalan)</option>
+    </select>
+    <div id="kddkBox" hidden>
+      Panjang awalan KDDK: <input type="number" id="klen" min="1" max="12" value="8">
+      <div class="muted">KDDK penuh unik per pelanggan, jadi dikelompokkan dari awalannya (default 8 karakter).</div>
+    </div>
+    <input type="text" id="gsearch" placeholder="Cari kode / petugas...">
+    <div class="gbar">
+      <button id="gall">Pilih yang terlihat</button>
+      <button id="gnone">Kosongkan</button>
+      <span class="muted" id="gcount">0 dipilih</span>
+    </div>
+    <div id="glist"><span class="muted">Upload file dulu.</span></div>
+    <label><input type="checkbox" id="gmerge"> Gabung semua pilihan jadi satu poligon</label>
+    <div style="margin-top:8px">Bentuk poligon:
+      <select id="mode">
+        <option value="concave">Ikut bentuk sebaran titik (concave)</option>
+        <option value="convex">Cembung di luar titik (convex)</option>
+      </select>
+    </div>
+    <div>Jarak maks antar titik: <span id="edgeVal">0.20 km</span></div>
+    <input type="range" id="edge" min="0.02" max="1" step="0.01" value="0.20">
+    <button class="primary" id="gbuild">Buat poligon untuk yang dipilih</button>
+  </section>
+
+  <section>
+    <label class="step">3. Atau buat poligon manual</label>
+    <button id="draw">Gambar poligon</button>
+    <button id="finish" hidden>Selesai</button>
+    <div class="muted">Klik peta untuk menambah titik. Tekan Esc untuk batal.</div>
+  </section>
+
+  <div id="status">Silakan upload file data pelanggan.</div>
+
+  <h3>4. Hasil blok (rekap ID pelanggan)</h3>
+  <div class="gbar">
+    <button id="delAll" class="danger">Hapus semua poligon</button>
+  </div>
+  <div id="polys"><p class="muted">Belum ada poligon.</p></div>
+  <button id="exportAll" class="primary">Unduh rekap semua poligon (xlsx)</button>
+  <div class="muted">Jika ada banyak poligon, semua data digabung dalam satu sheet dengan kolom POLIGON.</div>
+</div>
+<div id="map"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const tick = () => new Promise(r => setTimeout(r, 30));
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const GREY = '#facc15'; // titik belum masuk poligon: kuning terang
+const colorOf = n => `hsl(${(n * 137) % 360} 70% 45%)`;
+
+const map = L.map('map', { preferCanvas: true }).setView([-6.2, 106.68], 12);
+const baseLayers = {
+  'Peta jalan (CARTO)': L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', { maxZoom: 20, subdomains: 'abcd', attribution: '&copy; OpenStreetMap contributors &copy; CARTO' }),
+  'Satelit (Esri)': L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19, attribution: 'Tiles &copy; Esri' }),
+  'Peta OSM': L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap' })
+};
+baseLayers['Peta jalan (CARTO)'].addTo(map);
+L.control.layers(baseLayers, null, { collapsed: false }).addTo(map);
+const canvas = L.canvas({ padding: 0.3 });
+const pointLayer = L.layerGroup().addTo(map);
+
+let pts = [];     // {id, name, lat, lng, ok, marker, inPoly, rbm, kddk, raw}
+let polys = [];   // {name, poly, layer, color, bb, ids}
+let groups = new Map(); // key -> array of pts index
+let selected = new Set();
+
+const setStatus = t => $('status').textContent = t;
+$('edge').addEventListener('input', () => $('edgeVal').textContent = Number($('edge').value).toFixed(2) + ' km');
+
+// ---------- 1. Baca file ----------
+$('file').addEventListener('change', async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  setStatus('Membaca file... (file besar bisa butuh beberapa detik)');
+  await tick();
+  try {
+    const wb = XLSX.read(await f.arrayBuffer(), { type: 'array' });
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '' });
+    if (!rows.length) { setStatus('File kosong.'); return; }
+    const keys = Object.keys(rows[0]);
+    const find = re => keys.find(k => re.test(String(k).trim()));
+    const kId = find(/idpel/i), kX = find(/koordinat.?x|^x$|lat/i), kY = find(/koordinat.?y|^y$|lon|long/i);
+    const kRBM = find(/^rbm$/i), kKDDK = find(/^kddk$/i), kN = find(/^nama|name/i);
+    if (!kId || !kX || !kY) {
+      setStatus('Kolom tidak ditemukan. Dibutuhkan IDPEL, KOORDINAT X, KOORDINAT Y.\nKolom yang ada: ' + keys.join(', '));
+      return;
+    }
+    clearAll();
+    let skipped = 0, swapped = 0;
+    for (const r of rows) {
+      let x = parseFloat(String(r[kX]).replace(',', '.'));
+      let y = parseFloat(String(r[kY]).replace(',', '.'));
+      if (isNaN(x) || isNaN(y)) { skipped++; continue; }
+      if (Math.abs(x) > 90 && Math.abs(y) <= 90) { [x, y] = [y, x]; swapped++; }
+      const inIdn = x >= -11 && x <= 6 && y >= 95 && y <= 141;
+      if (!inIdn) { skipped++; continue; }
+      const p = {
+        id: String(r[kId]).trim(), name: kN ? String(r[kN]) : '', lat: x, lng: y, ok: true, inPoly: -1,
+        rbm: kRBM ? String(r[kRBM]).trim() : '', kddk: kKDDK ? String(r[kKDDK]).trim() : '', raw: r
+      };
+      p.marker = L.circleMarker([x, y], { renderer: canvas, radius: 4, stroke: true, color: '#000', weight: 0.6, fillColor: GREY, fillOpacity: 1 });
+      pointLayer.addLayer(p.marker);
+      pts.push(p);
+    }
+    if (pts.length) map.fitBounds(L.latLngBounds(pts.map(p => [p.lat, p.lng])));
+    buildGroups();
+    $('gby').disabled = !kRBM && !kKDDK;
+    setStatus(`Total baris: ${rows.length}\nTitik valid: ${pts.length}\nDilewati (kosong / di luar Indonesia): ${skipped}` +
+      (swapped ? `\nKoordinat tertukar (diperbaiki otomatis): ${swapped}` : '') +
+      (kRBM ? `\nPetugas (RBM): ${groups.size} kelompok` : '\nKolom RBM tidak ditemukan'));
+    renderGroups();
+    renderPanel();
+  } catch (err) {
+    setStatus('Gagal membaca file: ' + err.message);
+  }
+});
+
+function clearAll() {
+  pointLayer.clearLayers();
+  polys.forEach(P => P.layer.remove());
+  polys = []; pts = []; selected = new Set();
+}
+
+// ---------- 2. Kelompok petugas / KDDK ----------
+function groupKey(p) {
+  if ($('gby').value === 'rbm') return p.rbm;
+  const n = Math.max(1, Number($('klen').value) || 8);
+  return p.kddk.slice(0, n);
+}
+function buildGroups() {
+  groups = new Map();
+  pts.forEach((p, i) => {
+    const k = groupKey(p);
+    if (!k) return;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(i);
+  });
+}
+function renderGroups() {
+  const q = $('gsearch').value.trim().toUpperCase();
+  const entries = [...groups.entries()].filter(([k]) => k.toUpperCase().includes(q)).sort((a, b) => a[0].localeCompare(b[0]));
+  $('glist').innerHTML = entries.length
+    ? entries.map(([k, ids]) => `<label class="gitem"><input type="checkbox" value="${esc(k)}" ${selected.has(k) ? 'checked' : ''}> ${esc(k)} <span class="muted">(${ids.length})</span></label>`).join('')
+    : '<span class="muted">Tidak ada yang cocok.</span>';
+  $('gcount').textContent = `${selected.size} dipilih`;
+}
+$('gby').addEventListener('change', () => {
+  $('kddkBox').hidden = $('gby').value !== 'kddk';
+  selected = new Set();
+  if (pts.length) { buildGroups(); renderGroups(); }
+});
+$('klen').addEventListener('change', () => {
+  selected = new Set();
+  if (pts.length) { buildGroups(); renderGroups(); }
+});
+$('gsearch').addEventListener('input', renderGroups);
+$('glist').addEventListener('change', e => {
+  if (e.target.type !== 'checkbox') return;
+  e.target.checked ? selected.add(e.target.value) : selected.delete(e.target.value);
+  $('gcount').textContent = `${selected.size} dipilih`;
+});
+$('gall').addEventListener('click', () => {
+  const q = $('gsearch').value.trim().toUpperCase();
+  [...groups.keys()].filter(k => k.toUpperCase().includes(q)).forEach(k => selected.add(k));
+  renderGroups();
+});
+$('gnone').addEventListener('click', () => { selected = new Set(); renderGroups(); });
+
+$('gbuild').addEventListener('click', async () => {
+  if (!selected.size) { setStatus('Pilih minimal satu petugas / KDDK dulu.'); return; }
+  const merge = $('gmerge').checked, mode = $('mode').value, edge = Number($('edge').value);
+  const keys = [...selected].sort();
+  const label = $('gby').value === 'rbm' ? 'Petugas' : 'KDDK';
+  const jobs = merge
+    ? [{ name: `${label} gabungan (${keys.length})`, ids: keys.flatMap(k => groups.get(k)) }]
+    : keys.map(k => ({ name: k, ids: groups.get(k) }));
+  const failed = [];
+  let made = 0;
+  for (let j = 0; j < jobs.length; j++) {
+    const job = jobs[j];
+    setStatus(`Membuat poligon ${j + 1} dari ${jobs.length}: ${job.name}...`);
+    await tick();
+    if (job.ids.length < 3) { failed.push(`${job.name} (kurang dari 3 titik)`); continue; }
+    const fc = turf.featureCollection(job.ids.map(i => turf.point([pts[i].lng, pts[i].lat])));
+    const poly = mode === 'convex' ? turf.convex(fc) : turf.concave(fc, { maxEdge: edge, units: 'kilometers' });
+    if (!poly) { failed.push(`${job.name} (gagal, naikkan jarak maks)`); continue; }
+    addPolygon(poly, job.name, true);
+    made++;
+  }
+  recompute();
+  if (polys.length) {
+    const b = L.latLngBounds([]);
+    polys.slice(-made || undefined).forEach(P => b.extend(P.layer.getBounds()));
+    if (b.isValid()) map.fitBounds(b, { padding: [20, 20] });
+  }
+  setStatus(`Selesai: ${made} poligon dibuat.` + (failed.length ? `\nTidak dibuat (${failed.length}): ` + failed.slice(0, 10).join(', ') + (failed.length > 10 ? ' ...' : '') : ''));
+});
+
+// ---------- 3. Gambar manual ----------
+let drawing = false, verts = [], tmpLine = null;
+$('draw').addEventListener('click', () => {
+  drawing = true; verts = [];
+  $('finish').hidden = false;
+  map.getContainer().style.cursor = 'crosshair';
+  setStatus('Klik peta untuk menambah titik poligon. Klik "Selesai" atau tekan Esc untuk batal.');
+});
+map.on('click', e => {
+  if (!drawing) return;
+  verts.push([e.latlng.lng, e.latlng.lat]);
+  if (tmpLine) tmpLine.remove();
+  tmpLine = L.polyline(verts.map(v => [v[1], v[0]]), { color: '#111', dashArray: '4' }).addTo(map);
+});
+function stopDraw() {
+  drawing = false; verts = [];
+  if (tmpLine) { tmpLine.remove(); tmpLine = null; }
+  $('finish').hidden = true;
+  map.getContainer().style.cursor = '';
+}
+$('finish').addEventListener('click', () => {
+  if (verts.length < 3) { setStatus('Minimal 3 titik untuk membuat poligon.'); return; }
+  const poly = turf.polygon([[...verts, verts[0]]]);
+  stopDraw();
+  addPolygon(poly, 'Manual ' + (polys.length + 1));
+  setStatus('Poligon manual dibuat.');
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && drawing) { stopDraw(); setStatus('Gambar dibatalkan.'); }
+});
+
+// ---------- 4. Poligon & rekap ----------
+function addPolygon(poly, name, silent) {
+  const color = colorOf(polys.length);
+  const layer = L.geoJSON(poly, { style: { color, weight: 2, fillColor: color, fillOpacity: 0.12 } }).addTo(map);
+  polys.push({ name, poly, layer, color, bb: turf.bbox(poly), ids: [] });
+  if (!silent) {
+    recompute();
+    map.fitBounds(layer.getBounds(), { padding: [20, 20] });
+  }
+}
+
+function recompute() {
+  pts.forEach(p => p.inPoly = -1);
+  polys.forEach((P, pi) => {
+    P.ids = [];
+    const [minX, minY, maxX, maxY] = P.bb;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (p.lng < minX || p.lng > maxX || p.lat < minY || p.lat > maxY) continue;
+      if (turf.booleanPointInPolygon([p.lng, p.lat], P.poly)) {
+        P.ids.push(i);
+        if (p.inPoly < 0) p.inPoly = pi;
+      }
+    }
+  });
+  pts.forEach(p => p.marker.setStyle({ fillColor: p.inPoly >= 0 ? polys[p.inPoly].color : GREY }));
+  renderPanel();
+}
+
+function renderPanel() {
+  const box = $('polys');
+  if (!polys.length) { box.innerHTML = '<p class="muted">Belum ada poligon.</p>'; return; }
+  box.innerHTML = polys.map((P, pi) => {
+    const preview = P.ids.slice(0, 500).map(i => esc(pts[i].id) + ' — ' + esc(pts[i].name)).join('<br>');
+    const more = P.ids.length > 500 ? `<br>…dan ${P.ids.length - 500} lainnya (lihat di file unduhan)` : '';
+    return `<div class="card">
+      <div class="row"><span class="dot" style="background:${P.color}"></span><b>${esc(P.name)}</b><span class="cnt">${P.ids.length} pelanggan</span></div>
+      <div class="row">
+        <button data-a="zoom" data-i="${pi}">Zoom</button>
+        <button data-a="xlsx" data-i="${pi}">Unduh xlsx</button>
+        <button class="danger" data-a="del" data-i="${pi}">Hapus</button>
+      </div>
+      <details><summary>Lihat daftar ID</summary><div class="list">${preview || '<span class="muted">Tidak ada pelanggan di dalam poligon.</span>'}${more}</div></details>
+    </div>`;
+  }).join('');
+}
+
+$('polys').addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  const i = +b.dataset.i;
+  if (b.dataset.a === 'zoom') map.fitBounds(polys[i].layer.getBounds(), { padding: [20, 20] });
+  if (b.dataset.a === 'xlsx') exportWb([polys[i]], 'rekap_' + safe(polys[i].name) + '.xlsx');
+  if (b.dataset.a === 'del') {
+    polys[i].layer.remove();
+    polys.splice(i, 1);
+    recompute();
+  }
+});
+
+$('delAll').addEventListener('click', () => {
+  polys.forEach(P => P.layer.remove());
+  polys = [];
+  recompute();
+  setStatus('Semua poligon dihapus.');
+});
+
+$('exportAll').addEventListener('click', () => {
+  if (!polys.length) { setStatus('Belum ada poligon untuk direkap.'); return; }
+  exportWb(polys, 'rekap_semua_poligon.xlsx');
+});
+
+const safe = s => String(s).replace(/[^\p{L}\p{N} _-]/gu, '_');
+function exportWb(list, filename) {
+  const wb = XLSX.utils.book_new();
+  const summary = list.map(P => ({ POLIGON: P.name, JUMLAH_PELANGGAN: P.ids.length }));
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summary), 'Ringkasan');
+  if (list.length <= 20) {
+    list.forEach((P, k) => {
+      const rows = P.ids.map(i => ({ ...pts[i].raw, POLIGON: P.name }));
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), (safe(P.name) + '_' + (k + 1)).slice(0, 31));
+    });
+  } else {
+    // terlalu banyak poligon untuk satu sheet per poligon: gabungkan dalam satu sheet
+    const rows = [];
+    list.forEach(P => P.ids.forEach(i => rows.push({ ...pts[i].raw, POLIGON: P.name })));
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Data');
+  }
+  XLSX.writeFile(wb, filename);
+}
+</script>
+</body>
+</html>
