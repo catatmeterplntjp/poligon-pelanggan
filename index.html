@@ -320,6 +320,7 @@ function renderPanel() {
     return `<div class="card">
       <div class="row"><span class="dot" style="background:${P.color}"></span><b>${esc(P.name)}</b><span class="cnt">${P.ids.length} pelanggan</span></div>
       <div class="row">
+        <label class="muted">Warna titik: <input type="color" data-a="color" data-i="${pi}" value="${P.color}"></label>
         <button data-a="zoom" data-i="${pi}">Zoom</button>
         <button data-a="xlsx" data-i="${pi}">Unduh xlsx</button>
         <button class="danger" data-a="del" data-i="${pi}">Hapus</button>
@@ -340,6 +341,18 @@ $('polys').addEventListener('click', e => {
     polys.splice(i, 1);
     recompute();
   }
+});
+
+// Ganti warna poligon: warna garis/area dan semua titik di dalamnya ikut berubah
+$('polys').addEventListener('input', e => {
+  if (e.target.dataset.a !== 'color') return;
+  const P = polys[+e.target.dataset.i];
+  if (!P) return;
+  P.color = e.target.value;
+  P.layer.setStyle({ color: P.color, fillColor: P.color });
+  pts.forEach(p => { if (p.inPoly >= 0 && polys[p.inPoly] === P) p.marker.setStyle({ fillColor: P.color }); });
+  const dot = e.target.closest('.card').querySelector('.dot');
+  if (dot) dot.style.background = P.color;
 });
 
 $('delAll').addEventListener('click', () => {
