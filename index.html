@@ -36,6 +36,13 @@
   #glist { max-height: 240px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 6px; background: #fff; padding: 4px 8px; }
   .gitem { display: block; padding: 2px 0; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
   .gbar { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; margin: 4px 0; }
+  #qres { margin-top: 6px; max-height: 200px; overflow-y: auto; }
+  .qitem { padding: 4px 6px; border-radius: 4px; cursor: pointer; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .qitem:hover { background: #e0e7ff; }
+  #detail { position: fixed; left: 360px; right: 0; bottom: 0; max-height: 45%; overflow-y: auto; background: #fff; border-top: 3px solid #2563eb; box-shadow: 0 -4px 16px rgba(0,0,0,.15); padding: 12px 16px; z-index: 1000; }
+  #detail table { border-collapse: collapse; font-size: 13px; }
+  #detail td { padding: 3px 12px 3px 0; vertical-align: top; }
+  #detail td:first-child { color: #64748b; white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -84,6 +91,13 @@
     <div class="muted">Klik peta untuk menambah titik. Tekan Esc untuk batal.</div>
   </section>
 
+  <section>
+    <label class="step">Cari pelanggan / koordinat</label>
+    <div class="gbar"><input type="text" id="q" placeholder="IDPEL / nama, atau lintang, bujur" style="flex:1"><button class="primary" id="qgo">Cari</button></div>
+    <div class="muted">Contoh: 545103461267 atau -6.1150, 106.8874</div>
+    <div id="qres"></div>
+  </section>
+
   <div id="status">Silakan upload file data pelanggan.</div>
 
   <h3>4. Hasil blok (rekap ID pelanggan)</h3>
@@ -95,6 +109,7 @@
   <div class="muted">Jika ada banyak poligon, semua data digabung dalam satu sheet dengan kolom POLIGON.</div>
 </div>
 <div id="map"></div>
+<div id="detail" hidden></div>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -153,7 +168,9 @@ $('file').addEventListener('change', async e => {
         id: String(r[kId]).trim(), name: kN ? String(r[kN]) : '', lat: x, lng: y, ok: true, inPoly: -1,
         rbm: kRBM ? String(r[kRBM]).trim() : '', kddk: kKDDK ? String(r[kKDDK]).trim() : '', raw: r
       };
-      p.marker = L.circleMarker([x, y], { renderer: canvas, radius: 4, stroke: true, color: '#000', weight: 0.6, fillColor: GREY, fillOpacity: 1 });
+      p.marker = L.circleMarker([x, y], { renderer: canvas, radius: 4, stroke: true, color: '#000', weight: 0.6, fillColor: GREY, fillOpacity: 1, bubblingMouseEvents: false });
+      const idx = pts.length;
+      p.marker.on('click', () => { if (!drawing) showDetail(idx); });
       pointLayer.addLayer(p.marker);
       pts.push(p);
     }
@@ -174,6 +191,9 @@ function clearAll() {
   pointLayer.clearLayers();
   polys.forEach(P => P.layer.remove());
   polys = []; pts = []; selected = new Set();
+  $('detail').hidden = true;
+  $('qres').innerHTML = '';
+  if (target) { target.remove(); target = null; }
 }
 
 // ---------- 2. Kelompok petugas / KDDK ----------
@@ -249,6 +269,83 @@ $('gbuild').addEventListener('click', async () => {
     if (b.isValid()) map.fitBounds(b, { padding: [20, 20] });
   }
   setStatus(`Selesai: ${made} poligon dibuat.` + (failed.length ? `\nTidak dibuat (${failed.length}): ` + failed.slice(0, 10).join(', ') + (failed.length > 10 ? ' ...' : '') : ''));
+});
+
+// ---------- Cari & detail pelanggan ----------
+let target = null;
+const toRad = d => d * Math.PI / 180;
+function distM(a, b) {
+  const h = Math.sin(toRad(b.lat - a.lat) / 2) ** 2 +
+    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(toRad(b.lng - a.lng) / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.sqrt(h));
+}
+function nearest(lat, lng, k) {
+  const q = { lat, lng };
+  return pts.map((p, i) => [distM(q, p), i]).sort((a, b) => a[0] - b[0]).slice(0, k);
+}
+function parseCoord(s) {
+  const m = s.match(/^(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)$/);
+  if (!m) return null;
+  let lat = parseFloat(m[1]), lng = parseFloat(m[2]);
+  if (Math.abs(lat) > 90 && Math.abs(lng) <= 90) [lat, lng] = [lng, lat];
+  return (lat >= -11 && lat <= 6 && lng >= 95 && lng <= 141) ? { lat, lng } : null;
+}
+function focusPoint(i) {
+  const p = pts[i];
+  map.setView([p.lat, p.lng], Math.max(map.getZoom(), 17));
+  showDetail(i);
+}
+function doSearch() {
+  const s = $('q').value.trim();
+  if (!s) { $('qres').innerHTML = ''; return; }
+  if (!pts.length) { setStatus('Upload data dulu.'); return; }
+  const c = parseCoord(s);
+  if (c) {
+    const list = nearest(c.lat, c.lng, 10);
+    map.setView([c.lat, c.lng], Math.max(map.getZoom(), 17));
+    if (target) target.remove();
+    target = L.circleMarker([c.lat, c.lng], { radius: 10, color: '#dc2626', weight: 3, fill: false }).addTo(map);
+    $('qres').innerHTML = `<div class="muted">10 pelanggan terdekat dari ${c.lat}, ${c.lng}:</div>` +
+      list.map(([d, i]) => `<div class="qitem" data-i="${i}">${esc(pts[i].id)} — ${esc(pts[i].name)} <span class="muted">${Math.round(d)} m</span></div>`).join('');
+    return;
+  }
+  const key = s.toUpperCase(), hits = [];
+  for (let i = 0; i < pts.length && hits.length < 50; i++) {
+    if (pts[i].id.toUpperCase().includes(key) || pts[i].name.toUpperCase().includes(key)) hits.push(i);
+  }
+  $('qres').innerHTML = hits.length
+    ? `<div class="muted">${hits.length} hasil (maks 50):</div>` + hits.map(i => `<div class="qitem" data-i="${i}">${esc(pts[i].id)} — ${esc(pts[i].name)}</div>`).join('')
+    : '<div class="muted">Tidak ditemukan.</div>';
+}
+$('qgo').addEventListener('click', doSearch);
+$('q').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
+$('qres').addEventListener('click', e => {
+  const d = e.target.closest('.qitem');
+  if (d) focusPoint(+d.dataset.i);
+});
+
+function showDetail(i) {
+  const p = pts[i];
+  const inside = polys.filter(P => turf.booleanPointInPolygon([p.lng, p.lat], P.poly)).map(P => P.name);
+  const near = nearest(p.lat, p.lng, 6).filter(([, j]) => j !== i).slice(0, 5);
+  const rows = Object.keys(p.raw).map(k => `<tr><td>${esc(k)}</td><td>${esc(p.raw[k])}</td></tr>`).join('');
+  $('detail').innerHTML = `
+    <div class="row" style="justify-content:space-between"><b>Detail pelanggan</b><button id="dclose">Tutup</button></div>
+    <div style="display:flex;gap:28px;flex-wrap:wrap;margin-top:6px">
+      <table>${rows}
+        <tr><td>Koordinat</td><td>${p.lat}, ${p.lng}</td></tr>
+        <tr><td>Poligon</td><td>${inside.length ? inside.map(esc).join(', ') : '<span class="muted">tidak di dalam poligon</span>'}</td></tr>
+      </table>
+      <div><b>Pelanggan terdekat</b>
+        ${near.map(([d, j]) => `<div class="qitem" data-i="${j}">${esc(pts[j].id)} — ${esc(pts[j].name)} <span class="muted">${Math.round(d)} m</span></div>`).join('')}
+      </div>
+    </div>`;
+  $('detail').hidden = false;
+}
+$('detail').addEventListener('click', e => {
+  if (e.target.id === 'dclose') { $('detail').hidden = true; return; }
+  const d = e.target.closest('.qitem');
+  if (d) focusPoint(+d.dataset.i);
 });
 
 // ---------- 3. Gambar manual ----------
