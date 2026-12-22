@@ -115,9 +115,11 @@
 const $ = id => document.getElementById(id);
 const tick = () => new Promise(r => setTimeout(r, 30));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const GREY = '#facc15'; // titik belum masuk poligon: kuning terang
+const GREY = '#facc15';                       // titik belum masuk poligon: kuning terang
 const colorOf = n => `hsl(${(n * 137) % 360} 70% 45%)`;
+const toRad = d => d * Math.PI / 180;
 
+// ---------- Peta ----------
 const map = L.map('map', { preferCanvas: true }).setView([-6.2, 106.68], 12);
 const baseLayers = {
   'Peta jalan (CARTO)': L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', { maxZoom: 20, subdomains: 'abcd', attribution: '&copy; OpenStreetMap contributors &copy; CARTO' }),
@@ -126,16 +128,96 @@ const baseLayers = {
 };
 baseLayers['Peta jalan (CARTO)'].addTo(map);
 L.control.layers(baseLayers, null, { collapsed: false }).addTo(map);
-const canvas = L.canvas({ padding: 0.3 });
-const pointLayer = L.layerGroup().addTo(map);
 
-let pts = [];     // {id, name, lat, lng, ok, marker, inPoly, rbm, kddk, raw}
+// Pane terpisah: titik (canvas) di atas poligon, lingkaran merah di atas titik
+map.createPane('ptPane');
+map.getPane('ptPane').style.zIndex = 450;
+
+let pts = [];     // {id, name, lat, lng, color, inPoly, rbm, kddk, raw}
 let polys = [];   // {name, poly, layer, color, bb, ids}
-let groups = new Map(); // key -> array of pts index
+let groups = new Map();
 let selected = new Set();
+
+// Semua titik digambar di SATU canvas (bukan ribuan objek marker) agar ringan
+const PtLayer = L.Layer.extend({
+  onAdd(m) {
+    this._m = m;
+    this._c = L.DomUtil.create('canvas');
+    this._c.style.position = 'absolute';
+    this._c.style.pointerEvents = 'none';
+    m.getPane('ptPane').appendChild(this._c);
+    m.on('moveend zoomend viewreset resize', this.redraw, this);
+    this.redraw();
+  },
+  onRemove(m) {
+    m.off('moveend zoomend viewreset resize', this.redraw, this);
+    this._c.remove();
+  },
+  redraw() {
+    if (!this._m) return;
+    const m = this._m, c = this._c, size = m.getSize();
+    c.width = size.x; c.height = size.y;
+    const tl = m.containerPointToLayerPoint([0, 0]);
+    L.DomUtil.setPosition(c, tl);
+    const ctx = c.getContext('2d');
+    ctx.clearRect(0, 0, size.x, size.y);
+    const b = m.getBounds();
+    const padLat = (b.getNorth() - b.getSouth()) * 0.05, padLng = (b.getEast() - b.getWest()) * 0.05;
+    const s = b.getSouth() - padLat, n = b.getNorth() + padLat, w = b.getWest() - padLng, e = b.getEast() + padLng;
+    const r = Math.min(4, Math.max(2, m.getZoom() - 12)), sz = r * 2;
+    for (const p of pts) {
+      if (p.lat < s || p.lat > n || p.lng < w || p.lng > e) continue; // hanya gambar yang terlihat
+      const q = m.latLngToLayerPoint([p.lat, p.lng]);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(q.x - tl.x - r, q.y - tl.y - r, sz, sz);
+    }
+  }
+});
+const ptLayer = new PtLayer().addTo(map);
+
+// Lingkaran merah: hasil pencarian dan pelanggan yang dipilih
+const searchMarks = L.layerGroup().addTo(map);
+const selMark = L.layerGroup().addTo(map);
+const ring = (lat, lng) => L.circleMarker([lat, lng], { pane: 'markerPane', radius: 10, color: '#dc2626', weight: 3, fill: false, interactive: false });
 
 const setStatus = t => $('status').textContent = t;
 $('edge').addEventListener('input', () => $('edgeVal').textContent = Number($('edge').value).toFixed(2) + ' km');
+
+// ---------- Jarak & pencarian terdekat ----------
+function distM(a, b) {
+  const h = Math.sin(toRad(b.lat - a.lat) / 2) ** 2 +
+    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(toRad(b.lng - a.lng) / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.sqrt(h));
+}
+// k pelanggan terdekat tanpa mengurutkan seluruh data
+function nearest(lat, lng, k) {
+  const q = { lat, lng }, out = [];
+  for (let i = 0; i < pts.length; i++) {
+    const d = distM(q, pts[i]);
+    if (out.length < k || d < out[out.length - 1][0]) {
+      let j = out.length;
+      out.push([d, i]);
+      while (j > 0 && out[j - 1][0] > d) { out[j] = out[j - 1]; j--; }
+      out[j] = [d, i];
+      if (out.length > k) out.pop();
+    }
+  }
+  return out;
+}
+// pelanggan terdekat dari titik klik, hanya jika berada dalam ~20 piksel layar
+function nearestWithin(ll, px) {
+  const mPerPx = 156543.03392 * Math.cos(toRad(ll.lat)) / Math.pow(2, map.getZoom());
+  const maxM = px * mPerPx;
+  const dLat = maxM / 111320, dLng = maxM / (111320 * Math.cos(toRad(ll.lat)));
+  let best = -1, bd = Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    if (Math.abs(p.lat - ll.lat) > dLat || Math.abs(p.lng - ll.lng) > dLng) continue;
+    const d = distM(ll, p);
+    if (d < bd) { bd = d; best = i; }
+  }
+  return bd <= maxM ? best : -1;
+}
 
 // ---------- 1. Baca file ----------
 $('file').addEventListener('change', async e => {
@@ -162,18 +244,13 @@ $('file').addEventListener('change', async e => {
       let y = parseFloat(String(r[kY]).replace(',', '.'));
       if (isNaN(x) || isNaN(y)) { skipped++; continue; }
       if (Math.abs(x) > 90 && Math.abs(y) <= 90) { [x, y] = [y, x]; swapped++; }
-      const inIdn = x >= -11 && x <= 6 && y >= 95 && y <= 141;
-      if (!inIdn) { skipped++; continue; }
-      const p = {
-        id: String(r[kId]).trim(), name: kN ? String(r[kN]) : '', lat: x, lng: y, ok: true, inPoly: -1,
+      if (!(x >= -11 && x <= 6 && y >= 95 && y <= 141)) { skipped++; continue; } // di luar Indonesia
+      pts.push({
+        id: String(r[kId]).trim(), name: kN ? String(r[kN]) : '', lat: x, lng: y, color: GREY, inPoly: -1,
         rbm: kRBM ? String(r[kRBM]).trim() : '', kddk: kKDDK ? String(r[kKDDK]).trim() : '', raw: r
-      };
-      p.marker = L.circleMarker([x, y], { renderer: canvas, radius: 4, stroke: true, color: '#000', weight: 0.6, fillColor: GREY, fillOpacity: 1, bubblingMouseEvents: false });
-      const idx = pts.length;
-      p.marker.on('click', () => { if (!drawing) showDetail(idx); });
-      pointLayer.addLayer(p.marker);
-      pts.push(p);
+      });
     }
+    ptLayer.redraw();
     if (pts.length) map.fitBounds(L.latLngBounds(pts.map(p => [p.lat, p.lng])));
     buildGroups();
     $('gby').disabled = !kRBM && !kKDDK;
@@ -188,19 +265,16 @@ $('file').addEventListener('change', async e => {
 });
 
 function clearAll() {
-  pointLayer.clearLayers();
-  polys.forEach(P => P.layer.remove());
-  polys = []; pts = []; selected = new Set();
-  $('detail').hidden = true;
-  $('qres').innerHTML = '';
-  if (target) { target.remove(); target = null; }
+  pts = []; polys.forEach(P => P.layer.remove()); polys = []; selected = new Set();
+  searchMarks.clearLayers(); selMark.clearLayers();
+  $('detail').hidden = true; $('qres').innerHTML = '';
+  ptLayer.redraw();
 }
 
 // ---------- 2. Kelompok petugas / KDDK ----------
 function groupKey(p) {
   if ($('gby').value === 'rbm') return p.rbm;
-  const n = Math.max(1, Number($('klen').value) || 8);
-  return p.kddk.slice(0, n);
+  return p.kddk.slice(0, Math.max(1, Number($('klen').value) || 8));
 }
 function buildGroups() {
   groups = new Map();
@@ -224,10 +298,7 @@ $('gby').addEventListener('change', () => {
   selected = new Set();
   if (pts.length) { buildGroups(); renderGroups(); }
 });
-$('klen').addEventListener('change', () => {
-  selected = new Set();
-  if (pts.length) { buildGroups(); renderGroups(); }
-});
+$('klen').addEventListener('change', () => { selected = new Set(); if (pts.length) { buildGroups(); renderGroups(); } });
 $('gsearch').addEventListener('input', renderGroups);
 $('glist').addEventListener('change', e => {
   if (e.target.type !== 'checkbox') return;
@@ -263,89 +334,13 @@ $('gbuild').addEventListener('click', async () => {
     made++;
   }
   recompute();
-  if (polys.length) {
+  const newOnes = polys.slice(polys.length - made);
+  if (newOnes.length) {
     const b = L.latLngBounds([]);
-    polys.slice(-made || undefined).forEach(P => b.extend(P.layer.getBounds()));
+    newOnes.forEach(P => b.extend(P.layer.getBounds()));
     if (b.isValid()) map.fitBounds(b, { padding: [20, 20] });
   }
   setStatus(`Selesai: ${made} poligon dibuat.` + (failed.length ? `\nTidak dibuat (${failed.length}): ` + failed.slice(0, 10).join(', ') + (failed.length > 10 ? ' ...' : '') : ''));
-});
-
-// ---------- Cari & detail pelanggan ----------
-let target = null;
-const toRad = d => d * Math.PI / 180;
-function distM(a, b) {
-  const h = Math.sin(toRad(b.lat - a.lat) / 2) ** 2 +
-    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(toRad(b.lng - a.lng) / 2) ** 2;
-  return 2 * 6371000 * Math.asin(Math.sqrt(h));
-}
-function nearest(lat, lng, k) {
-  const q = { lat, lng };
-  return pts.map((p, i) => [distM(q, p), i]).sort((a, b) => a[0] - b[0]).slice(0, k);
-}
-function parseCoord(s) {
-  const m = s.match(/^(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)$/);
-  if (!m) return null;
-  let lat = parseFloat(m[1]), lng = parseFloat(m[2]);
-  if (Math.abs(lat) > 90 && Math.abs(lng) <= 90) [lat, lng] = [lng, lat];
-  return (lat >= -11 && lat <= 6 && lng >= 95 && lng <= 141) ? { lat, lng } : null;
-}
-function focusPoint(i) {
-  const p = pts[i];
-  map.setView([p.lat, p.lng], Math.max(map.getZoom(), 17));
-  showDetail(i);
-}
-function doSearch() {
-  const s = $('q').value.trim();
-  if (!s) { $('qres').innerHTML = ''; return; }
-  if (!pts.length) { setStatus('Upload data dulu.'); return; }
-  const c = parseCoord(s);
-  if (c) {
-    const list = nearest(c.lat, c.lng, 10);
-    map.setView([c.lat, c.lng], Math.max(map.getZoom(), 17));
-    if (target) target.remove();
-    target = L.circleMarker([c.lat, c.lng], { radius: 10, color: '#dc2626', weight: 3, fill: false }).addTo(map);
-    $('qres').innerHTML = `<div class="muted">10 pelanggan terdekat dari ${c.lat}, ${c.lng}:</div>` +
-      list.map(([d, i]) => `<div class="qitem" data-i="${i}">${esc(pts[i].id)} — ${esc(pts[i].name)} <span class="muted">${Math.round(d)} m</span></div>`).join('');
-    return;
-  }
-  const key = s.toUpperCase(), hits = [];
-  for (let i = 0; i < pts.length && hits.length < 50; i++) {
-    if (pts[i].id.toUpperCase().includes(key) || pts[i].name.toUpperCase().includes(key)) hits.push(i);
-  }
-  $('qres').innerHTML = hits.length
-    ? `<div class="muted">${hits.length} hasil (maks 50):</div>` + hits.map(i => `<div class="qitem" data-i="${i}">${esc(pts[i].id)} — ${esc(pts[i].name)}</div>`).join('')
-    : '<div class="muted">Tidak ditemukan.</div>';
-}
-$('qgo').addEventListener('click', doSearch);
-$('q').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
-$('qres').addEventListener('click', e => {
-  const d = e.target.closest('.qitem');
-  if (d) focusPoint(+d.dataset.i);
-});
-
-function showDetail(i) {
-  const p = pts[i];
-  const inside = polys.filter(P => turf.booleanPointInPolygon([p.lng, p.lat], P.poly)).map(P => P.name);
-  const near = nearest(p.lat, p.lng, 6).filter(([, j]) => j !== i).slice(0, 5);
-  const rows = Object.keys(p.raw).map(k => `<tr><td>${esc(k)}</td><td>${esc(p.raw[k])}</td></tr>`).join('');
-  $('detail').innerHTML = `
-    <div class="row" style="justify-content:space-between"><b>Detail pelanggan</b><button id="dclose">Tutup</button></div>
-    <div style="display:flex;gap:28px;flex-wrap:wrap;margin-top:6px">
-      <table>${rows}
-        <tr><td>Koordinat</td><td>${p.lat}, ${p.lng}</td></tr>
-        <tr><td>Poligon</td><td>${inside.length ? inside.map(esc).join(', ') : '<span class="muted">tidak di dalam poligon</span>'}</td></tr>
-      </table>
-      <div><b>Pelanggan terdekat</b>
-        ${near.map(([d, j]) => `<div class="qitem" data-i="${j}">${esc(pts[j].id)} — ${esc(pts[j].name)} <span class="muted">${Math.round(d)} m</span></div>`).join('')}
-      </div>
-    </div>`;
-  $('detail').hidden = false;
-}
-$('detail').addEventListener('click', e => {
-  if (e.target.id === 'dclose') { $('detail').hidden = true; return; }
-  const d = e.target.closest('.qitem');
-  if (d) focusPoint(+d.dataset.i);
 });
 
 // ---------- 3. Gambar manual ----------
@@ -355,12 +350,6 @@ $('draw').addEventListener('click', () => {
   $('finish').hidden = false;
   map.getContainer().style.cursor = 'crosshair';
   setStatus('Klik peta untuk menambah titik poligon. Klik "Selesai" atau tekan Esc untuk batal.');
-});
-map.on('click', e => {
-  if (!drawing) return;
-  verts.push([e.latlng.lng, e.latlng.lat]);
-  if (tmpLine) tmpLine.remove();
-  tmpLine = L.polyline(verts.map(v => [v[1], v[0]]), { color: '#111', dashArray: '4' }).addTo(map);
 });
 function stopDraw() {
   drawing = false; verts = [];
@@ -379,10 +368,23 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && drawing) { stopDraw(); setStatus('Gambar dibatalkan.'); }
 });
 
+// Klik peta: saat menggambar -> tambah titik; selain itu -> pilih pelanggan terdekat (dalam ~20 px)
+map.on('click', e => {
+  // saat menggambar: klik tepat di atas titik (≈6 px) menampilkan detail, selain itu menambah titik poligon
+  if (drawing && nearestWithin(e.latlng, 6) < 0) {
+    verts.push([e.latlng.lng, e.latlng.lat]);
+    if (tmpLine) tmpLine.remove();
+    tmpLine = L.polyline(verts.map(v => [v[1], v[0]]), { color: '#111', dashArray: '4', interactive: false }).addTo(map);
+    return;
+  }
+  const i = nearestWithin(e.latlng, 20);
+  if (i >= 0) selectPoint(i, false);
+});
+
 // ---------- 4. Poligon & rekap ----------
 function addPolygon(poly, name, silent) {
   const color = colorOf(polys.length);
-  const layer = L.geoJSON(poly, { style: { color, weight: 2, fillColor: color, fillOpacity: 0.12 } }).addTo(map);
+  const layer = L.geoJSON(poly, { interactive: false, style: { color, weight: 2, fillColor: color, fillOpacity: 0.12 } }).addTo(map);
   polys.push({ name, poly, layer, color, bb: turf.bbox(poly), ids: [] });
   if (!silent) {
     recompute();
@@ -404,7 +406,8 @@ function recompute() {
       }
     }
   });
-  pts.forEach(p => p.marker.setStyle({ fillColor: p.inPoly >= 0 ? polys[p.inPoly].color : GREY }));
+  pts.forEach(p => p.color = p.inPoly >= 0 ? polys[p.inPoly].color : GREY);
+  ptLayer.redraw();
   renderPanel();
 }
 
@@ -440,14 +443,15 @@ $('polys').addEventListener('click', e => {
   }
 });
 
-// Ganti warna poligon: warna garis/area dan semua titik di dalamnya ikut berubah
+// Ganti warna poligon: area dan semua titik di dalamnya ikut berubah
 $('polys').addEventListener('input', e => {
   if (e.target.dataset.a !== 'color') return;
   const P = polys[+e.target.dataset.i];
   if (!P) return;
   P.color = e.target.value;
   P.layer.setStyle({ color: P.color, fillColor: P.color });
-  pts.forEach(p => { if (p.inPoly >= 0 && polys[p.inPoly] === P) p.marker.setStyle({ fillColor: P.color }); });
+  pts.forEach(p => { if (p.inPoly >= 0 && polys[p.inPoly] === P) p.color = P.color; });
+  ptLayer.redraw();
   const dot = e.target.closest('.card').querySelector('.dot');
   if (dot) dot.style.background = P.color;
 });
@@ -475,13 +479,88 @@ function exportWb(list, filename) {
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), (safe(P.name) + '_' + (k + 1)).slice(0, 31));
     });
   } else {
-    // terlalu banyak poligon untuk satu sheet per poligon: gabungkan dalam satu sheet
     const rows = [];
     list.forEach(P => P.ids.forEach(i => rows.push({ ...pts[i].raw, POLIGON: P.name })));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Data');
   }
   XLSX.writeFile(wb, filename);
 }
+
+// ---------- Cari ----------
+function parseCoord(s) {
+  const m = s.match(/^(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)$/);
+  if (!m) return null;
+  let lat = parseFloat(m[1]), lng = parseFloat(m[2]);
+  if (Math.abs(lat) > 90 && Math.abs(lng) <= 90) [lat, lng] = [lng, lat];
+  return (lat >= -11 && lat <= 6 && lng >= 95 && lng <= 141) ? { lat, lng } : null;
+}
+function listItems(idxs, extra) {
+  return idxs.map(([d, i]) => `<div class="qitem" data-i="${i}">${esc(pts[i].id)} — ${esc(pts[i].name)} ${extra ? `<span class="muted">${Math.round(d)} m</span>` : ''}</div>`).join('');
+}
+function doSearch() {
+  const s = $('q').value.trim();
+  searchMarks.clearLayers();
+  if (!s) { $('qres').innerHTML = ''; return; }
+  if (!pts.length) { setStatus('Upload data dulu.'); return; }
+  const c = parseCoord(s);
+  if (c) {
+    const list = nearest(c.lat, c.lng, 10);
+    ring(c.lat, c.lng).addTo(searchMarks);
+    map.setView([c.lat, c.lng], Math.max(map.getZoom(), 17));
+    $('qres').innerHTML = `<div class="muted">10 pelanggan terdekat dari ${c.lat}, ${c.lng}:</div>` + listItems(list, true);
+    return;
+  }
+  const key = s.toUpperCase(), hits = [];
+  for (let i = 0; i < pts.length && hits.length < 50; i++) {
+    if (pts[i].id.toUpperCase().includes(key) || pts[i].name.toUpperCase().includes(key)) hits.push(i);
+  }
+  if (!hits.length) { $('qres').innerHTML = '<div class="muted">Tidak ditemukan.</div>'; return; }
+  hits.forEach(i => ring(pts[i].lat, pts[i].lng).addTo(searchMarks));
+  if (hits.length === 1) {
+    selectPoint(hits[0], true);
+  } else {
+    const b = L.latLngBounds(hits.map(i => [pts[i].lat, pts[i].lng]));
+    map.fitBounds(b, { padding: [40, 40], maxZoom: 18 });
+  }
+  $('qres').innerHTML = `<div class="muted">${hits.length} hasil (maks 50):</div>` +
+    listItems(hits.map(i => [0, i]), false);
+}
+$('qgo').addEventListener('click', doSearch);
+$('q').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
+$('qres').addEventListener('click', e => {
+  const d = e.target.closest('.qitem');
+  if (d) selectPoint(+d.dataset.i, true);
+});
+
+// ---------- Pilih pelanggan & detail ----------
+function selectPoint(i, pan) {
+  const p = pts[i];
+  selMark.clearLayers();
+  ring(p.lat, p.lng).addTo(selMark);
+  if (pan) map.setView([p.lat, p.lng], Math.max(map.getZoom(), 17));
+  showDetail(i);
+}
+function showDetail(i) {
+  const p = pts[i];
+  const inside = polys.filter(P => turf.booleanPointInPolygon([p.lng, p.lat], P.poly)).map(P => P.name);
+  const near = nearest(p.lat, p.lng, 6).filter(([, j]) => j !== i).slice(0, 5);
+  const rows = Object.keys(p.raw).map(k => `<tr><td>${esc(k)}</td><td>${esc(p.raw[k])}</td></tr>`).join('');
+  $('detail').innerHTML = `
+    <div class="row" style="justify-content:space-between"><b>Detail pelanggan</b><button id="dclose">Tutup</button></div>
+    <div style="display:flex;gap:28px;flex-wrap:wrap;margin-top:6px">
+      <table>${rows}
+        <tr><td>Koordinat</td><td>${p.lat}, ${p.lng}</td></tr>
+        <tr><td>Poligon</td><td>${inside.length ? inside.map(esc).join(', ') : '<span class="muted">tidak di dalam poligon</span>'}</td></tr>
+      </table>
+      <div><b>Pelanggan terdekat</b>${listItems(near, true)}</div>
+    </div>`;
+  $('detail').hidden = false;
+}
+$('detail').addEventListener('click', e => {
+  if (e.target.id === 'dclose') { $('detail').hidden = true; return; }
+  const d = e.target.closest('.qitem');
+  if (d) selectPoint(+d.dataset.i, true);
+});
 </script>
 </body>
 </html>
