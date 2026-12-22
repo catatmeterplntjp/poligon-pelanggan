@@ -164,21 +164,32 @@ const PtLayer = L.Layer.extend({
     const b = m.getBounds();
     const padLat = (b.getNorth() - b.getSouth()) * 0.05, padLng = (b.getEast() - b.getWest()) * 0.05;
     const s = b.getSouth() - padLat, n = b.getNorth() + padLat, w = b.getWest() - padLng, e = b.getEast() + padLng;
-    const r = Math.min(4, Math.max(2, m.getZoom() - 12)), sz = r * 2;
+    const r = Math.min(4.5, Math.max(2.5, m.getZoom() - 11));
     for (const p of pts) {
       if (p.lat < s || p.lat > n || p.lng < w || p.lng > e) continue; // hanya gambar yang terlihat
       const q = m.latLngToLayerPoint([p.lat, p.lng]);
+      ctx.beginPath();
+      ctx.arc(q.x - tl.x, q.y - tl.y, r, 0, Math.PI * 2);   // titik bulat
       ctx.fillStyle = p.color;
-      ctx.fillRect(q.x - tl.x - r, q.y - tl.y - r, sz, sz);
+      ctx.fill();
+      ctx.lineWidth = 0.6;
+      ctx.strokeStyle = '#000';
+      ctx.stroke();
     }
   }
 });
 const ptLayer = new PtLayer().addTo(map);
 
-// Lingkaran merah: hasil pencarian dan pelanggan yang dipilih
-const searchMarks = L.layerGroup().addTo(map);
-const selMark = L.layerGroup().addTo(map);
+// Satu lingkaran merah: berpindah ke koordinat yang dipilih, hilang saat klik di tempat lain
+let redRing = null;
 const ring = (lat, lng) => L.circleMarker([lat, lng], { pane: 'markerPane', radius: 10, color: '#dc2626', weight: 3, fill: false, interactive: false });
+function setRing(lat, lng) {
+  if (redRing) redRing.remove();
+  redRing = ring(lat, lng).addTo(map);
+}
+function clearRing() {
+  if (redRing) { redRing.remove(); redRing = null; }
+}
 
 const setStatus = t => $('status').textContent = t;
 $('edge').addEventListener('input', () => $('edgeVal').textContent = Number($('edge').value).toFixed(2) + ' km');
@@ -266,7 +277,7 @@ $('file').addEventListener('change', async e => {
 
 function clearAll() {
   pts = []; polys.forEach(P => P.layer.remove()); polys = []; selected = new Set();
-  searchMarks.clearLayers(); selMark.clearLayers();
+  clearRing();
   $('detail').hidden = true; $('qres').innerHTML = '';
   ptLayer.redraw();
 }
@@ -379,6 +390,7 @@ map.on('click', e => {
   }
   const i = nearestWithin(e.latlng, 20);
   if (i >= 0) selectPoint(i, false);
+  else clearRing();
 });
 
 // ---------- 4. Poligon & rekap ----------
@@ -499,13 +511,12 @@ function listItems(idxs, extra) {
 }
 function doSearch() {
   const s = $('q').value.trim();
-  searchMarks.clearLayers();
   if (!s) { $('qres').innerHTML = ''; return; }
   if (!pts.length) { setStatus('Upload data dulu.'); return; }
   const c = parseCoord(s);
   if (c) {
     const list = nearest(c.lat, c.lng, 10);
-    ring(c.lat, c.lng).addTo(searchMarks);
+    setRing(c.lat, c.lng);
     map.setView([c.lat, c.lng], Math.max(map.getZoom(), 17));
     $('qres').innerHTML = `<div class="muted">10 pelanggan terdekat dari ${c.lat}, ${c.lng}:</div>` + listItems(list, true);
     return;
@@ -515,7 +526,7 @@ function doSearch() {
     if (pts[i].id.toUpperCase().includes(key) || pts[i].name.toUpperCase().includes(key)) hits.push(i);
   }
   if (!hits.length) { $('qres').innerHTML = '<div class="muted">Tidak ditemukan.</div>'; return; }
-  hits.forEach(i => ring(pts[i].lat, pts[i].lng).addTo(searchMarks));
+  setRing(pts[hits[0]].lat, pts[hits[0]].lng);
   if (hits.length === 1) {
     selectPoint(hits[0], true);
   } else {
@@ -535,8 +546,7 @@ $('qres').addEventListener('click', e => {
 // ---------- Pilih pelanggan & detail ----------
 function selectPoint(i, pan) {
   const p = pts[i];
-  selMark.clearLayers();
-  ring(p.lat, p.lng).addTo(selMark);
+  setRing(p.lat, p.lng);
   if (pan) map.setView([p.lat, p.lng], Math.max(map.getZoom(), 17));
   showDetail(i);
 }
